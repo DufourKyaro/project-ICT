@@ -1,0 +1,96 @@
+
+#include "stm32f091xc.h"
+#include "stdio.h"
+#include "stdbool.h"
+#include "leds.h"
+#include "buttons.h"
+#include "usart2.h"
+#include "ad.h"
+#include "main.h"
+
+// Aangemaakte variabelen:
+
+static uint8_t count = 0; // om later LEDS aan te sturen via de potentiometer
+
+static volatile uint32_t ticks = 0; // werkt voor WaitForMs en voor interupts
+
+static uint32_t adc_value = 0; // potentiometer waardes worden hier opgeslagen
+
+static char buffer[50]; // zorgt voor leesbaarheid van waardes in Putty
+
+int main(void)
+{
+	// initialisatie
+	SystemClock_Config(); // stelt de klokfrequentie van de klok in op 48Mhz
+	InitButtons(); // maakt mogelijk om knoppen toe te voegen later in het programma (niet de reboot knop)
+	InitLeds(); // zorgt dat er later LEDS kunnen gebruikt worden van de microcontroller
+	InitUsart2(9600); //baudrate van de microcontrollere
+	InitAd(); // activeert de ADC voor de potentiometer
+	StringToUsart2("Reboot\r\n"); // als ik de code reboot zal dit aangetoont worden in Putty
+	
+	for(count = 0; count <= 8; count++)	//|
+	{																		//|
+		SetLed(count);										//|
+		WaitForMs(100);										//| Dit stuk code zorgt voor de opstart animatie van je LEDS of na een Reboot
+	}																		//|
+	WaitForMs(250);											//|
+	ByteToLeds(0);											//|
+																			//|
+	while (1)
+	{	
+		adc_value = GetAdValue(); // Leest de waarde van de potentiometer vanuit pin PA0
+		
+		sprintf(buffer, "Potmeter waarde: %lu\r\n", (unsigned long)adc_value); // zet de waarde om naar een lijn tekst
+		StringToUsart2(buffer); // zorgt voor de communicatie via de USB naar Putty
+		
+		WaitForMs(250); // wacht 250ms voor de nieuwe lus begint
+	}
+	
+	return 0; // verplicht op het einde van een main lus. 
+						//Kijkt of de code zonder fouten verlopen is, maar in een oneindige lus komt de code hier nooit.
+}
+
+void SysTick_Handler(void)
+{
+	ticks++;
+}
+
+void WaitForMs(uint32_t timespan)
+{
+	uint32_t startTime = ticks;
+	
+	while(ticks < startTime + timespan);
+}
+
+// Klokken instellen. Deze functie niet wijzigen, tenzij je goed weet wat je doet.
+void SystemClock_Config(void)
+{
+	RCC->CR |= RCC_CR_HSITRIM_4;														// HSITRIM op 16 zetten, dit is standaard (ook na reset).
+	RCC->CR  |= RCC_CR_HSION;																// Internal high speed oscillator enable (8MHz)
+	while((RCC->CR & RCC_CR_HSIRDY) == 0);									// Wacht tot HSI zeker ingeschakeld is
+	
+	RCC->CFGR &= ~RCC_CFGR_SW;															// System clock op HSI zetten (SWS is status geupdatet door hardware)	
+	while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI);	// Wachten to effectief HSI in actie is getreden
+	
+	RCC->CR &= ~RCC_CR_PLLON;																// Eerst PLL uitschakelen
+	while((RCC->CR & RCC_CR_PLLRDY) != 0);									// Wacht tot PLL zeker uitgeschakeld is
+	
+	RCC->CFGR |= RCC_CFGR_PLLSRC_HSI_PREDIV;								// 01: HSI/PREDIV selected as PLL input clock
+	RCC->CFGR2 |= RCC_CFGR2_PREDIV_DIV2;										// prediv = /2		=> 4MHz
+	RCC->CFGR |= RCC_CFGR_PLLMUL12;													// PLL multiplied by 12 => 48MHz
+	
+	FLASH->ACR |= FLASH_ACR_LATENCY;												//  meer dan 24 MHz, dus latency op 1 (p 67)
+	
+	RCC->CR |= RCC_CR_PLLON;																// PLL inschakelen
+	while((RCC->CR & RCC_CR_PLLRDY) == 0);									// Wacht tot PLL zeker ingeschakeld is
+
+	RCC->CFGR |= RCC_CFGR_SW_PLL; 													// PLLCLK selecteren als SYSCLK (48MHz)
+	while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL);	// Wait until the PLL is switched on
+		
+	RCC->CFGR |= RCC_CFGR_HPRE_DIV1;												// SYSCLK niet meer delen, dus HCLK = 48MHz
+	RCC->CFGR |= RCC_CFGR_PPRE_DIV1;												// HCLK niet meer delen, dus PCLK = 48MHz	
+	
+	SystemCoreClockUpdate();																// Nieuwe waarde van de core frequentie opslaan in SystemCoreClock variabele
+	SysTick_Config(48000);																	// Interrupt genereren. Zie core_cm0.h, om na ieder 1ms een interrupt 
+																													// te hebben op SysTick_Handler()
+}
