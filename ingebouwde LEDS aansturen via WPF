@@ -1,0 +1,198 @@
+/// µCONTROLLER
+
+#include "stm32f091xc.h"
+#include "stdio.h"
+#include "stdbool.h"
+#include "usart2.h"
+#include "main.h"
+#include "leds.h"
+
+// Globale variabele voor de milliseconden-teller
+static volatile uint32_t ticks = 0;
+
+void SystemClock_Config(void);
+void WaitForMs(uint32_t timespan);
+void Setup_Onboard_LED(void);
+
+int main(void)
+{
+    SystemClock_Config();
+    InitLeds();
+    InitUsart2(9600);
+    // InitButtons(); // Niet meer nodig als je alleen WPF gebruikt
+    
+    uint8_t ledState = 0;
+    
+    while (1)
+    {	
+        // --- LUISTER NAAR INKOMENDE UART DATA VANUIT WPF ---
+        if (USART2->ISR & USART_ISR_RXNE) 
+        {
+            char rx_char = (char)USART2->RDR; // Lees de binnengekomen byte
+            
+            // Als WPF '1' stuurt -> alle LED's aan (waarde 255)
+            if (rx_char == '1')
+            {
+                ledState = 255;
+            }
+            
+            // Als WPF '0' stuurt -> alle LED's uit (waarde 0)
+            if (rx_char == '0')
+            {
+                ledState = 0;
+            }
+        }
+        
+        // Stuur de huidige status door naar de LED's
+        ByteToLeds(ledState);
+        WaitForMs(20);
+    }
+    
+    return 0;
+}
+
+// --- SYSTICK INTERRUPT & TIMER FUNCTIES (deze ontbraken) ---
+void SysTick_Handler(void)
+{
+    ticks++;
+}
+
+void WaitForMs(uint32_t timespan)
+{
+    uint32_t startTime = ticks;
+    while(ticks < startTime + timespan);
+}
+
+// Klokconfiguratie voor STM32F091 op 48MHz
+void SystemClock_Config(void)
+{
+	RCC->CR |= RCC_CR_HSITRIM_4;														
+	RCC->CR  |= RCC_CR_HSION;																
+	while((RCC->CR & RCC_CR_HSIRDY) == 0);									
+	
+	RCC->CFGR &= ~RCC_CFGR_SW;																
+	while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI);	
+	
+	RCC->CR &= ~RCC_CR_PLLON;																
+	while((RCC->CR & RCC_CR_PLLRDY) != 0);									
+	
+	RCC->CFGR |= RCC_CFGR_PLLSRC_HSI_PREDIV;								
+	RCC->CFGR2 |= RCC_CFGR2_PREDIV_DIV2;										
+	RCC->CFGR |= RCC_CFGR_PLLMUL12;													
+	
+	FLASH->ACR |= FLASH_ACR_LATENCY;												
+	
+	RCC->CR |= RCC_CR_PLLON;																
+	while((RCC->CR & RCC_CR_PLLRDY) == 0);									
+
+	RCC->CFGR |= RCC_CFGR_SW_PLL; 													
+	while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL);	
+		
+	RCC->CFGR |= RCC_CFGR_HPRE_DIV1;												
+	RCC->CFGR |= RCC_CFGR_PPRE_DIV1;												
+	
+	SystemCoreClockUpdate();																
+	SysTick_Config(48000);																	
+}
+
+/// WPF
+
+<Window x:Class="project_ICT.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:project_ICT"
+        mc:Ignorable="d"
+        Title="MainWindow" Height="450" Width="800">
+    <Grid>
+        <Button Content="wissel naar dim of RGB" HorizontalAlignment="Center" Margin="0,166,0,0" VerticalAlignment="Top" Height="93" Width="156" Click="Button_Click" x:Name="BtnToggle"/>
+    </Grid>
+</Window>
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Navigation;
+using System.Windows.Shapes;
+using System.IO.Ports;
+
+namespace project_ICT
+{
+    /// <summary>
+    /// Interaction logic for MainWindow.xaml
+    /// </summary>
+    public partial class MainWindow : Window
+    {
+        private SerialPort _serialPort;
+        private bool _isLedOn = false;
+        public MainWindow()
+        {
+            try
+            {
+                // Pas "COM3" aan naar jouw poortnummer indien nodig (bijv. COM4)
+                _serialPort = new SerialPort("COM3", 9600);
+                _serialPort.ReadTimeout = 500;
+                _serialPort.WriteTimeout = 500;
+                _serialPort.Open();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Kan geen verbinding maken met de seriële poort: {ex.Message}",
+                                "Verbindingsfout",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Error);
+            }
+        }
+
+        private void Button_Click(object sender, RoutedEventArgs e)
+        {
+            if (_serialPort != null && _serialPort.IsOpen)
+            {
+                try
+                {
+                    _isLedOn = !_isLedOn;
+
+                    if (_isLedOn)
+                    {
+                        _serialPort.Write("1"); // Stuurt '1' naar STM32 -> LED AAN
+                        BtnToggle.Content = "LED UITschakelen";
+                    }
+                    else
+                    {
+                        _serialPort.Write("0"); // Stuurt '0' naar STM32 -> LED UIT
+                        BtnToggle.Content = "LED AANschakelen";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Fout bij verzenden van data: {ex.Message}",
+                                    "Communicatiefout",
+                                    MessageBoxButton.OK,
+                                    MessageBoxImage.Error);
+                }
+            }
+            else
+            {
+                MessageBox.Show("De seriële poort is niet geopend of verbonden.",
+                                "Waarschuwing",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Warning);
+            }
+        }
+        private void Window_Closed(object sender, EventArgs e)
+        {
+            if (_serialPort != null && _serialPort.IsOpen)
+            {
+                _serialPort.Close();
+            }
+        }
+    }
+}
