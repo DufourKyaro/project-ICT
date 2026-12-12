@@ -1,0 +1,399 @@
+#µcontroller
+
+#include "stm32f091xc.h"
+#include "stdio.h"
+#include "stdbool.h"
+#include "leds.h"
+#include "buttons.h"
+#include "usart2.h"
+#include "ad.h"
+#include "main.h"
+
+#define PWM_MAX      1000U
+#define ADC_MAX      4095U
+#define SLIDER_MAX   255U
+#define POT_DEADBAND 25U
+
+static volatile uint32_t ticks = 0;
+
+static void InitRgbPwm(void);
+static void SetRgbLeds(uint32_t red, uint32_t green, uint32_t blue);
+static void CalcRgb(uint32_t val, uint32_t *red, uint32_t *green, uint32_t *blue);
+
+int main(void)
+{
+    uint32_t value = 0;      // Huidige waarde (0..4095) voor de kleuren
+    uint32_t last_pot = 0;   // Vorige waarde van de potentiometer
+
+    SystemClock_Config();
+    InitButtons();
+    InitLeds();
+    InitUsart2(9600);
+    InitAd();
+    InitRgbPwm();
+
+    last_pot = GetAdValue();
+    StringToUsart2("Klaar (Slider + Potentiometer)\r\n");
+
+    while (1)
+    {
+        // 1. Nieuwe sliderwaarde (0..255) lezen van USART2
+        if (USART2->ISR & USART_ISR_RXNE)
+        {
+            uint8_t slider = (uint8_t)USART2->RDR;
+            value = ((uint32_t)slider * ADC_MAX) / SLIDER_MAX;
+        }
+
+        // 2. Potentiometer lezen (gemiddelde van 8 metingen tegen ruis)
+        uint32_t sum = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            sum += GetAdValue();
+        }
+        uint32_t pot = sum / 8U;
+
+        // Enkel overnemen als de potentiometer echt gedraaid is
+        uint32_t diff = (pot > last_pot) ? (pot - last_pot) : (last_pot - pot);
+        if (diff > POT_DEADBAND)
+        {
+            last_pot = pot;
+            value = pot;
+        }
+
+        // 3. RGB-waarden berekenen en naar de LED's sturen
+        uint32_t red = 0;
+        uint32_t green = 0;
+        uint32_t blue = 0;
+
+        CalcRgb(value, &red, &green, &blue);
+        SetRgbLeds(red, green, blue);
+
+        WaitForMs(30);
+    }
+}
+
+static void CalcRgb(uint32_t val, uint32_t *red, uint32_t *green, uint32_t *blue)
+{
+    uint32_t r = 0;
+    uint32_t g = 0;
+    uint32_t b = 0;
+
+    if (val > ADC_MAX)
+    {
+        val = ADC_MAX;
+    }
+
+    if (val <= 1024U)
+    {
+        // Deel 1: Groen -> Blauw erbij -> Groen omlaag
+        if (val <= 512U)
+        {
+            g = PWM_MAX;
+            b = (val * PWM_MAX) / 512U;
+        }
+        else
+        {
+            uint32_t sub = val - 512U;
+            g = PWM_MAX - ((sub * PWM_MAX) / 512U);
+            b = PWM_MAX;
+        }
+    }
+    else if (val <= 2042U)
+    {
+        // Deel 2: Blauw -> Rood erbij -> Blauw omlaag
+        uint32_t sub_val = val - 1025U;
+        if (sub_val <= 508U)
+        {
+            b = PWM_MAX;
+            r = (sub_val * PWM_MAX) / 508U;
+        }
+        else
+        {
+            uint32_t sub = sub_val - 508U;
+            b = PWM_MAX - ((sub * PWM_MAX) / 509U);
+            r = PWM_MAX;
+        }
+    }
+    else if (val <= 3067U)
+    {
+        // Deel 3: Rood -> Groen erbij -> Rood omlaag
+        uint32_t sub_val = val - 2043U;
+        if (sub_val <= 512U)
+        {
+            r = PWM_MAX;
+            g = (sub_val * PWM_MAX) / 512U;
+        }
+        else
+        {
+            uint32_t sub = sub_val - 512U;
+            r = PWM_MAX - ((sub * PWM_MAX) / 512U);
+            g = PWM_MAX;
+        }
+    }
+    else
+    {
+        // Deel 4: Overgang naar wit
+        uint32_t sub_val = val - 3068U;
+        uint32_t range = ADC_MAX - 3068U;
+        r = (sub_val * PWM_MAX) / range;
+        g = PWM_MAX - ((sub_val * 700U) / range);
+        b = (sub_val * 600U) / range;
+    }
+
+    *red = r;
+    *green = g;
+    *blue = b;
+}
+
+static void InitRgbPwm(void)
+{
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN;
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN | RCC_APB1ENR_TIM3EN | RCC_APB1ENR_TIM14EN;
+
+    // PA1 = Rood (TIM2_CH2, AF2)
+    GPIOA->MODER &= ~(3U << (1 * 2));
+    GPIOA->MODER |=  (2U << (1 * 2));
+    GPIOA->AFR[0] &= ~(0xFU << (1 * 4));
+    GPIOA->AFR[0] |=  (2U << (1 * 4));
+
+    // PA4 = Groen (TIM14_CH1, AF4)
+    GPIOA->MODER &= ~(3U << (4 * 2));
+    GPIOA->MODER |=  (2U << (4 * 2));
+    GPIOA->AFR[0] &= ~(0xFU << (4 * 4));
+    GPIOA->AFR[0] |=  (4U << (4 * 4));
+
+    // PB0 = Blauw (TIM3_CH3, AF1)
+    GPIOB->MODER &= ~(3U << (0 * 2));
+    GPIOB->MODER |=  (2U << (0 * 2));
+    GPIOB->AFR[0] &= ~(0xFU << (0 * 4));
+    GPIOB->AFR[0] |=  (1U << (0 * 4));
+
+    TIM2->PSC = 47;  TIM2->ARR = PWM_MAX;
+    TIM3->PSC = 47;  TIM3->ARR = PWM_MAX;
+    TIM14->PSC = 47; TIM14->ARR = PWM_MAX;
+
+    TIM2->CCMR1  |= (6U << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+    TIM2->CCER   |= TIM_CCER_CC2E;
+    TIM2->CR1    |= TIM_CR1_CEN;
+
+    TIM3->CCMR2  |= (6U << TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC3PE;
+    TIM3->CCER   |= TIM_CCER_CC3E;
+    TIM3->CR1    |= TIM_CR1_CEN;
+
+    TIM14->CCMR1 |= (6U << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE;
+    TIM14->CCER  |= TIM_CCER_CC1E;
+    TIM14->CR1   |= TIM_CR1_CEN;
+}
+
+static void SetRgbLeds(uint32_t red, uint32_t green, uint32_t blue)
+{
+    // Common anode: PWM_MAX = uit, 0 = vol aan
+    TIM2->CCR2  = PWM_MAX - red;
+    TIM14->CCR1 = PWM_MAX - green;
+    TIM3->CCR3  = PWM_MAX - blue;
+}
+
+void SysTick_Handler(void)
+{
+    ticks++;
+}
+
+void WaitForMs(uint32_t timespan)
+{
+    uint32_t startTime = ticks;
+    while (ticks < startTime + timespan)
+    {
+    }
+}
+
+void SystemClock_Config(void)
+{
+    RCC->CR |= RCC_CR_HSITRIM_4;
+    RCC->CR |= RCC_CR_HSION;
+    while ((RCC->CR & RCC_CR_HSIRDY) == 0);
+
+    RCC->CFGR &= ~RCC_CFGR_SW;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI);
+
+    RCC->CR &= ~RCC_CR_PLLON;
+    while ((RCC->CR & RCC_CR_PLLRDY) != 0);
+
+    RCC->CFGR |= RCC_CFGR_PLLSRC_HSI_PREDIV;
+    RCC->CFGR2 |= RCC_CFGR2_PREDIV_DIV2;
+    RCC->CFGR |= RCC_CFGR_PLLMUL12;
+
+    FLASH->ACR |= FLASH_ACR_LATENCY;
+
+    RCC->CR |= RCC_CR_PLLON;
+    while ((RCC->CR & RCC_CR_PLLRDY) == 0);
+
+    RCC->CFGR |= RCC_CFGR_SW_PLL;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL);
+
+    RCC->CFGR |= RCC_CFGR_HPRE_DIV1;
+    RCC->CFGR |= RCC_CFGR_PPRE_DIV1;
+
+    SystemCoreClockUpdate();
+    SysTick_Config(48000);
+}
+
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#WPF
+
+<Window x:Class="project_ICT.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:project_ICT"
+        mc:Ignorable="d"
+        Title="MainWindow" Height="450" Width="800">
+    <Grid>
+        <Slider HorizontalAlignment="Left" Margin="196,53,0,0" VerticalAlignment="Top" Width="594" Height="52" Name="kleurverandering" Minimum="0" Maximum="255" ValueChanged="kleurverandering_ValueChanged"/>
+    </Grid>
+</Window>
+
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+#main code
+
+using class1;
+using System.IO.Ports;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Navigation;
+using System.Windows.Shapes;
+
+namespace project_ICT
+{
+    /// <summary>
+    /// Interaction logic for MainWindow.xaml
+    /// </summary>
+    public partial class MainWindow : Window
+    {
+        private const int DefaultSliderValue = 0;
+        private static readonly int[] ColorSteps = new int[] { 0, 64, 128, 192, 255 };
+
+        private readonly NucleoSerialController _serialController;
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            _serialController = new NucleoSerialController();
+            ConfigureKleurveranderingSlider();
+            _serialController.TryOpen();
+        }
+
+        private void ConfigureKleurveranderingSlider()
+        {
+            kleurverandering.Minimum = NucleoSerialController.MinValue;
+            kleurverandering.Maximum = NucleoSerialController.MaxValue;
+            kleurverandering.Value = DefaultSliderValue;
+        }
+
+        private void kleurverandering_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (!IsLoaded) return;
+
+            int rawValue = (int)Math.Round(e.NewValue);
+            SendColorStep(rawValue);
+        }
+
+        private void SendColorStep(int sliderValue)
+        {
+            int mappedValue = MapValueToSteps(sliderValue);
+            _serialController.SendByte(mappedValue);
+        }
+
+        private static int MapValueToSteps(int value)
+        {
+            int index = (value * ColorSteps.Length) / (NucleoSerialController.MaxValue + 1);
+            if (index >= ColorSteps.Length)
+            {
+                index = ColorSteps.Length - 1;
+            }
+            return ColorSteps[index];
+        }
+
+        private void Window_Closed(object sender, EventArgs e)
+        {
+            _serialController.Dispose();
+        }
+    }
+}
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+#klasse
+
+using System;
+using System.IO.Ports;
+
+namespace class1
+{
+    public class NucleoSerialController : IDisposable
+    {
+        public const string DefaultPortName = "COM3";
+        public const int DefaultBaudRate = 9600;
+        public const int MinValue = 0;
+        public const int MaxValue = 255;
+        public const int WriteTimeoutMs = 500;
+
+        private readonly SerialPort _serialPort;
+
+        public bool IsConnected => _serialPort != null && _serialPort.IsOpen;
+
+        public NucleoSerialController(string portName = DefaultPortName, int baudRate = DefaultBaudRate)
+        {
+            _serialPort = new SerialPort(portName, baudRate, Parity.None, 8, StopBits.One)
+            {
+                WriteTimeout = WriteTimeoutMs
+            };
+        }
+
+        public void TryOpen()
+        {
+            if (IsConnected) return;
+
+            try
+            {
+                _serialPort.Open();
+            }
+            catch
+            {
+                // Poort nog niet beschikbaar op dit moment
+            }
+        }
+
+        public void SendByte(int rawValue)
+        {
+            TryOpen();
+            if (!IsConnected) return;
+
+            byte clamped = ClampToByte(rawValue);
+            byte[] payload = new byte[] { clamped };
+            _serialPort.Write(payload, 0, payload.Length);
+        }
+
+        private static byte ClampToByte(int value)
+        {
+            if (value < MinValue) return MinValue;
+            if (value > MaxValue) return MaxValue;
+            return (byte)value;
+        }
+
+        public void Dispose()
+        {
+            if (IsConnected)
+            {
+                _serialPort.Close();
+            }
+            _serialPort?.Dispose();
+        }
+    }
+}
